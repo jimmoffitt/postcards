@@ -18,6 +18,12 @@ same region (state/country) as any of the feed's last region_cooldown posts
 waits while photos from elsewhere are left, and anything in up-next/ goes
 before everything in curated/.
 
+Reruns: when up-next/ and curated/ are both empty, a feed with "reruns": true
+(the default) reposts photos from posted/, the one posted longest ago first
+(after the on-this-day and region rules), and poster.py emails RERUN_ALERT_TO
+once each time a feed starts rerunning. Fresh photos always go first again
+as soon as there are any.
+
 Posts go out at fixed local times: window_start, then every interval_hours
 while before window_end -- with the built-in defaults (8-22, 6h) that's
 08:00, 14:00 and 20:00. With the window off, slots start at midnight.
@@ -57,6 +63,7 @@ DEFAULTS = {
     "season_days": 21,
     "region_cooldown": 2,  # posts before a region (state/country) may repeat; 0 = off
     "date_format": "Photo taken %Y-%m-%d",  # last line of each post; null to leave it off
+    "reruns": True,  # with nothing left to post, repost from posted/ (and email) until there is
 }
 ORDERS = ("on_this_day", "seasonal", "random")
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -119,6 +126,8 @@ def _validate(account: str, cfg: dict) -> None:
     if fmt is not None and not (isinstance(fmt, str) and "%" in fmt and "#" not in fmt):
         raise ValueError(f"{account}: date_format must be null or a strftime pattern like "
                          f"\"Photo taken %Y-%m-%d\" (no #), got {fmt!r}")
+    if not isinstance(cfg["reruns"], bool):
+        raise ValueError(f"{account}: reruns must be true or false")
     if cfg["order"] not in ORDERS:
         raise ValueError(f"{account}: order must be one of {list(ORDERS)}, got {cfg['order']!r}")
     days = cfg["season_days"]

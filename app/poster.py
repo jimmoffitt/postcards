@@ -12,6 +12,12 @@ hashtags + place hashtags), and moves the file into posted/. A photo in a
 group (groups_<Account>.json) is posted together with the rest of its group,
 as one post of up to 4 images with the group's message and place.
 
+With nothing in up-next/ or curated/, a feed with "reruns" on (the default)
+reposts from posted/ instead -- the photo whose last post is oldest first --
+leaving the file where it is, and emails RERUN_ALERT_TO (else ALERT_TO, via
+GMAIL_ADDRESS / GMAIL_APP_PASSWORD in .local.env) once per dry spell. The
+next fresh photo ends the reruns.
+
 feeds.json is re-read continuously, so hashtag and schedule edits apply to
 the next post without a restart. Enabling a feed needs a restart.
 
@@ -120,11 +126,29 @@ def save_state(account: str, state: dict) -> None:
     tmp.replace(path)
 
 
-def record_post(account: str, filename: str, uri: str, when: datetime.datetime) -> None:
+def record_post(account: str, filename: str, uri: str, when: datetime.datetime, rerun: bool = False) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    line = json.dumps({"account": account, "filename": filename, "uri": uri, "posted_at": when.isoformat()})
+    rec = {"account": account, "filename": filename, "uri": uri, "posted_at": when.isoformat()}
+    if rerun:
+        rec["rerun"] = True
     with _log_lock, open(POSTED_LOG, "a") as f:
-        f.write(line + "\n")
+        f.write(json.dumps(rec) + "\n")
+
+
+def last_posted_times(account: str) -> dict[str, datetime.datetime]:
+    """{filename: when it was last posted (first time or rerun)}, from the log."""
+    times = {}
+    if POSTED_LOG.exists():
+        with _log_lock, open(POSTED_LOG) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                    when = datetime.datetime.fromisoformat(rec["posted_at"])
+                except (ValueError, KeyError):
+                    continue
+                if rec.get("account") == account and when > times.get(rec.get("filename"), NEVER):
+                    times[rec["filename"]] = when
+    return times
 
 
 def recent_regions(account: str, entries: dict, groups: dict, count: int) -> list[str]:
@@ -253,6 +277,29 @@ def queue(account: str) -> tuple[dict, list[str], set[str]]:
     return entries, candidates, up_next & set(candidates)
 
 
+def rerun_queue(account: str) -> tuple[dict, list[str]]:
+    """(metadata entries, photos in posted/ that can be posted again)."""
+    entries = md.load_metadata(account)
+    return entries, [f for f in md.scan_posted(account) if f in entries]
+
+
+def rerun_order(units: dict, unit_entries: dict, feed_cfg: dict, today: datetime.date,
+                recent: list[str], last_times: dict) -> list[str]:
+    """Posts to rerun, in the order to try them: taken on today's date first
+    (with "on_this_day"), then not from a recent region, then the one whose
+    last post is oldest -- so reruns work through the whole archive before
+    repeating any of it."""
+    recent = set(recent)
+
+    def key(first):
+        entry = unit_entries[first]
+        on_this_day = feed_cfg["order"] == "on_this_day" and season_distance(entry.get("date_taken"), today) == 0
+        last = max((last_times.get(f, NEVER) for f in units[first]), default=NEVER)
+        return (not on_this_day, md.region(entry.get("place")) in recent, last)
+
+    return sorted(random.sample(list(units), len(units)), key=key)
+
+
 def post_units(candidates: list[str], groups: dict) -> dict[str, list[str]]:
     """The queue as posts: {first photo: [every photo in that post]}. A
     single photo is a post of its own; a group's queued photos go together,
@@ -321,38 +368,52 @@ def order_candidates(candidates: list[str], entries: dict, feed_cfg: dict, today
 
 
 def run_cycle(account: str, feed_cfg: dict, handle: str, app_password: str, dry_run: bool,
-              photo: str = None) -> bool:
+              photo: str = None) -> str | None:
     """Posts one photo, or one group -- `photo` (or its group) if given,
-    else per the feed's order. Returns True if something was posted."""
+    else per the feed's order; with nothing queued, reruns one from posted/
+    if the feed allows it. Returns "new" or "rerun" for what was posted (or,
+    with dry_run, would have been), None if nothing."""
     entries, candidates, up_next = queue(account)
     groups = md.load_groups(account)
     units = post_units(candidates, groups)
     queued = len(units)
+    rerun = False
     if photo:
         if photo not in candidates:
             logger.error("[%s] %s isn't an unposted photo in curated/ or up-next/ with metadata -- nothing posted", account, photo)
-            return False
+            return None
         units = {first: photos for first, photos in units.items() if photo in photos}
+    if not units and not photo and feed_cfg["reruns"]:
+        entries, posted = rerun_queue(account)
+        units = post_units(posted, groups)
+        rerun = bool(units)
+        if rerun:
+            logger.info("[%s] no curated photos ready to post -- rerunning one of %d past posts",
+                        account, len(units))
     if not units:
         logger.info("[%s] no curated photos ready to post -- nothing to do", account)
-        return False
+        return None
 
     # Seasonal (or random) order; a post with a photo that can't be made safe
     # to upload (see upload_prep) is skipped in favour of the next, not posted as-is.
     today = datetime.datetime.now(feed_cfg["tz"]).date()
     recent = recent_regions(account, entries, groups, feed_cfg["region_cooldown"])
     unit_entries = {first: md.effective_entry(first, entries, groups) for first in units}
-    ranks = up_next_ranks(account, units, groups)
-    for first in order_candidates(list(units), unit_entries, feed_cfg, today, recent, up_next, ranks):
+    if rerun:
+        ordered = rerun_order(units, unit_entries, feed_cfg, today, recent, last_posted_times(account))
+    else:
+        ordered = order_candidates(list(units), unit_entries, feed_cfg, today, recent, up_next,
+                                   up_next_ranks(account, units, groups))
+    for first in ordered:
         try:
             images = [upload_prep.prepare(md.find_photo(account, f)[0]) for f in units[first]]
             break
         except Exception as exc:
             logger.error("[%s] skipping %s: %s", account, ", ".join(units[first]), exc)
     else:
-        logger.error("[%s] none of the %d queued posts could be prepared -- nothing posted",
-                     account, len(units))
-        return False
+        logger.error("[%s] none of the %d %s posts could be prepared -- nothing posted",
+                     account, len(units), "past" if rerun else "queued")
+        return None
 
     photos = units[first]
     meta = unit_entries[first]
@@ -360,13 +421,15 @@ def run_cycle(account: str, feed_cfg: dict, handle: str, app_password: str, dry_
     distance = season_distance(meta.get("date_taken"), today)
     region = md.region(meta.get("place"))
     what = first if len(photos) == 1 else f"a group of {len(photos)} ({', '.join(photos)})"
+    last = max((last_posted_times(account).get(f, NEVER) for f in photos), default=NEVER) if rerun else None
     logger.info("[%s] selected %s%s, taken %s%s, in %s%s (%d queued; %s bytes, metadata stripped, %s)",
-                account, what, " from up-next/" if first in up_next else "",
+                account, what,
+                (f" to rerun (last posted {last:%Y-%m-%d})" if last > NEVER else " to rerun") if rerun else " from up-next/" if first in up_next else "",
                 meta.get("date_taken") or "on an unknown date",
                 "" if distance is None else f", {distance} days from today's date",
                 region or "no known region",
                 f" -- repeats a recent region ({', '.join(dict.fromkeys(recent))}): nothing else was left"
-                if region in recent and first not in up_next and distance != 0 else "",
+                if region in recent and first not in up_next and distance != 0 and not rerun else "",
                 queued, " + ".join(str(len(i.data)) for i in images), ", ".join(i.method for i in images))
 
     alt_texts = [entries[f].get("alt_text", "") for f in photos]
@@ -378,18 +441,43 @@ def run_cycle(account: str, feed_cfg: dict, handle: str, app_password: str, dry_
         logger.info("[%s] [dry-run] would post %s\n%s\n  text: %s", account, what,
                     "\n".join(f"  alt ({f}, {i.width}x{i.height}): {alt}"
                               for f, i, alt in zip(photos, images, alt_texts)), message)
-        return False
+        return "rerun" if rerun else "new"
 
     uri = post_to_bluesky(handle, app_password, images, alt_texts, message)
     now = datetime.datetime.now(datetime.timezone.utc)
     # Log before moving: if the move fails, the log alone still stops a repost.
     for f in photos:
-        record_post(account, f, uri, now)
-    logger.info("[%s] posted %s -> %s", account, what, uri)
+        record_post(account, f, uri, now, rerun=rerun)
+    logger.info("[%s] %s %s -> %s", account, "reran" if rerun else "posted", what, uri)
 
+    if rerun:
+        return "rerun"  # already in posted/
     for f in photos:
         dest = md.move_to_posted(account, f)
         logger.info("[%s] moved %s -> %s", account, f, dest)
+    return "new"
+
+
+def alert_reruns(account: str, since: str) -> bool:
+    """Emails RERUN_ALERT_TO (else ALERT_TO) that the feed has run out of
+    fresh photos. True if sent; on failure it's retried at the next rerun."""
+    import notify
+
+    to = notify.recipients("RERUN_ALERT_TO")
+    subject = f"Postcards: {account} is out of fresh photos"
+    body = (f"{account} has nothing left in up-next/ or curated/, so since "
+            f"{datetime.datetime.fromisoformat(since):%Y-%m-%d %H:%M} UTC it has been reposting photos "
+            f"from posted/, oldest first.\n\nCurate more and run app/sync_to_pi.sh; fresh photos go "
+            f"out again at the next slot. This is the only email until it runs out again.")
+    try:
+        notify.send(subject, body, to)
+    except KeyError as exc:
+        logger.error("[%s] rerun alert not sent: %s is not set in .local.env", account, exc)
+        return False
+    except Exception as exc:
+        logger.error("[%s] rerun alert to %s failed: %s", account, ", ".join(to) or "(nobody)", exc)
+        return False
+    logger.info("[%s] emailed rerun alert to %s", account, ", ".join(to))
     return True
 
 
@@ -398,10 +486,19 @@ def attempt(account: str, feed_cfg: dict, handle: str, app_password: str, dry_ru
     state = load_state(account)
     now = datetime.datetime.now(datetime.timezone.utc)
     try:
-        if run_cycle(account, feed_cfg, handle, app_password, dry_run, photo):
-            state["last_posted_at"] = now.isoformat()
+        posted = run_cycle(account, feed_cfg, handle, app_password, dry_run, photo)
     except Exception:
         logger.exception("[%s] post cycle failed, will try again at the next slot", account)
+        posted = None
+    if posted and not dry_run:
+        state["last_posted_at"] = now.isoformat()
+        if posted == "rerun":
+            state.setdefault("rerunning_since", now.isoformat())
+            if not state.get("rerun_alert_sent_at") and alert_reruns(account, state["rerunning_since"]):
+                state["rerun_alert_sent_at"] = now.isoformat()
+        elif state.pop("rerunning_since", None):
+            state.pop("rerun_alert_sent_at", None)
+            logger.info("[%s] fresh photos again -- reruns over", account)
     if not dry_run:
         state["last_attempt_at"] = now.isoformat()
         save_state(account, state)
@@ -537,6 +634,21 @@ def check(accounts: list[str], feeds: dict) -> bool:
         if no_alt:
             print(f"   ! no alt text: {', '.join(no_alt)}")
         print(f"   next post: {describe_next(load_state(account), cfg)}")
+        if not units:
+            if cfg["reruns"]:
+                rerun_entries, posted = rerun_queue(account)
+                past = post_units(posted, groups)
+                since = load_state(account).get("rerunning_since")
+                print(f"   ! nothing queued -- rerunning from {len(past)} past posts, oldest first"
+                      + (f" (since {since[:10]})" if since else ""))
+                import notify
+                missing = [v for v in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD") if not os.environ.get(v)]
+                to = notify.recipients("RERUN_ALERT_TO")
+                if missing or not to:
+                    print(f"   ✗ rerun alert email can't be sent: set {', '.join(missing + ([] if to else ['RERUN_ALERT_TO']))} in .local.env")
+                    ok = False
+            else:
+                print("   ! nothing queued, and reruns are off -- the feed is idle")
         if units:
             sample = order_candidates(list(units), unit_entries, cfg, datetime.datetime.now(cfg["tz"]).date(),
                                       recent, up_next, ranks)[0]

@@ -125,6 +125,7 @@ block overrides them, then the feed's own entry overrides both:
 | `order` | `on_this_day` | `on_this_day`, `seasonal` or `random`; see below |
 | `season_days` | `21` | For `seasonal`: how close, in days, a photo's calendar date must be to today's |
 | `region_cooldown` | `2` | Posts before a region (state or country) may repeat, while photos from elsewhere are queued; `0` turns it off |
+| `reruns` | `true` | With nothing in `up-next/` or `curated/`, repost from `posted/` (and email once); `false` leaves the feed idle |
 | `date_format` | `"Photo taken %Y-%m-%d"` | Last line of each post ([strftime](https://strftime.org) codes, e.g. `"Taken %B %Y"`); `null` to leave it off |
 
 **Schedule.** Posts go out at fixed local times: `window_start`, then every `interval_hours` until
@@ -144,6 +145,13 @@ left out has no posts.
    as any of the feed's last `region_cooldown` posts waits while photos from elsewhere are queued.
    Photos with no place are never held back. An on-this-day photo ignores this rule.
 4. Otherwise, **random**.
+
+**Reruns.** When `up-next/` and `curated/` are both empty, a feed with `"reruns": true` (the
+default) reposts photos from `posted/` instead, the one whose last post is oldest first (on-this-day
+and region rules still apply). Files stay in `posted/`, and the log marks those posts `"rerun": true`.
+The first rerun of a dry spell emails `RERUN_ALERT_TO` (else `ALERT_TO`) through Gmail, using
+`GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD` from the Pi's `app/.local.env`. The next sync with fresh
+photos ends the reruns.
 
 With `"order": "seasonal"`, step 2 is skipped and, after step 3, photos taken within `season_days`
 of today's calendar date (any year) come first, widening in `season_days` steps; undated photos go

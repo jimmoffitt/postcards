@@ -27,13 +27,12 @@ import argparse
 import datetime
 import json
 import os
-import smtplib
 import sys
 import urllib.parse
 import urllib.request
-from email.message import EmailMessage
 from pathlib import Path
 
+import notify
 from config import latest_slot, load_feeds
 
 HANDLES = {
@@ -85,14 +84,7 @@ def ago(iso: str | None, now: datetime.datetime) -> str:
 
 
 def send(subject: str, body: str) -> None:
-    sender = os.environ["GMAIL_ADDRESS"]
-    to = [a.strip() for a in os.environ["ALERT_TO"].split(",") if a.strip()]
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(to), subject
-    msg.set_content(body)       # kept short: the phone gateway turns it into a text
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
-        smtp.login(sender, os.environ["GMAIL_APP_PASSWORD"])
-        smtp.send_message(msg)
+    notify.send(subject, body)  # kept short: the phone gateway turns it into a text
     print(f"sent: {subject}")
 
 
