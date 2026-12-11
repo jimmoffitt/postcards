@@ -87,12 +87,68 @@ def build_hashtag_facets(text: str):
     return facets
 
 
-def post_to_bluesky(handle: str, app_password: str, images: list[upload_prep.PreparedImage],
-                    alt_texts: list[str], message: str) -> str:
-    from atproto import Client, models
+# atproto's default timeout is httpx's 5 s. On the Pi a DNS lookup can take that
+# long by itself, and a ~1 MB photo upload over a busy Wi-Fi link stalls for
+# longer than 5 s between writes: from Nov 29 to Dec 10, 2026 most missed slots
+# were httpx WriteTimeout / name-resolution errors. 30 s is roomy and still gives up.
+BSKY_TIMEOUT_S = 30.0
+# Waits between attempts within one slot (about 33 minutes in all), so a
+# network hiccup at the top of the hour no longer costs the whole slot.
+POST_RETRY_WAITS = (60, 180, 300, 600, 840)
+_STOP = threading.Event()   # set on SIGTERM/SIGINT, cuts retry waits short
 
-    client = Client()
-    client.login(handle, app_password)
+
+def make_client():
+    from atproto import Client
+    from atproto_client.request import Request
+    return Client(request=Request(timeout=BSKY_TIMEOUT_S))
+
+
+def _already_posted(client, handle: str, message: str, since: datetime.datetime) -> str | None:
+    """URI of a post with this text made since `since`: an attempt that timed out
+    may still have gone through, and retrying it would post twice."""
+    feed = client.get_author_feed(actor=handle, limit=5).feed
+    for item in feed:
+        record = item.post.record
+        created = datetime.datetime.fromisoformat(record.created_at.replace("Z", "+00:00"))
+        if record.text == message and created >= since - datetime.timedelta(minutes=1):
+            return item.post.uri
+    return None
+
+
+def post_to_bluesky(handle: str, app_password: str, images: list[upload_prep.PreparedImage],
+                    alt_texts: list[str], message: str, waits=POST_RETRY_WAITS) -> str:
+    """Post, retrying network failures for about half an hour. A rejected login
+    (wrong or revoked app password) is raised at once: Bluesky allows only 10
+    failed logins a day, and retrying can't fix it."""
+    from atproto_client.exceptions import NetworkError, InvokeTimeoutError, UnauthorizedError
+
+    started = datetime.datetime.now(datetime.timezone.utc)
+    for attempt_no, wait in enumerate((*waits, None), start=1):
+        try:
+            client = make_client()
+            client.login(handle, app_password)
+            if attempt_no > 1:
+                uri = _already_posted(client, handle, message, started)
+                if uri:
+                    logger.info("[%s] the earlier attempt went through after all: %s", handle, uri)
+                    return uri
+            return _send(client, images, alt_texts, message)
+        except UnauthorizedError:
+            raise
+        except (NetworkError, InvokeTimeoutError) as exc:
+            if wait is None or _STOP.is_set():
+                raise
+            cause = exc.__cause__ or exc.__context__
+            logger.warning("[%s] attempt %d failed (%s: %s); retrying in %d min", handle, attempt_no,
+                           type(exc).__name__, cause or exc, wait // 60)
+            if _STOP.wait(wait):
+                raise
+
+
+def _send(client, images: list[upload_prep.PreparedImage], alt_texts: list[str], message: str) -> str:
+    from atproto import models
+
     resp = client.send_images(
         text=message,
         images=[image.data for image in images],
@@ -570,8 +626,7 @@ def check(accounts: list[str], feeds: dict) -> bool:
             ok = False
         else:
             try:
-                from atproto import Client
-                Client().login(handle, app_password)
+                make_client().login(handle, app_password)
                 print(f"   ✓ login as {handle}")
             except Exception as exc:
                 content = getattr(getattr(exc, "response", None), "content", None)
@@ -711,6 +766,7 @@ def main():
     def _handle_signal(signum, _frame):
         logger.info("Received signal %d, shutting down", signum)
         stop_event.set()
+        _STOP.set()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
